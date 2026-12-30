@@ -29,6 +29,8 @@ end
 local UpgradeNet = makeRemote("UpgradeNet") -- client → serveur
 local Notify = makeRemote("Notify") -- serveur → client : (texte)
 local Discovered = makeRemote("Discovered") -- serveur → client : (speciesId)
+local Fx = makeRemote("Fx") -- serveur → client : (type d'effet, position) pour sons et particules
+local ClaimQuest = makeRemote("ClaimQuest") -- client → serveur : (numéro de quête)
 remotes.Parent = ReplicatedStorage
 
 ---------------------------------------------------------------------
@@ -44,6 +46,10 @@ type PlayerData = {
 	adopted: number,
 	receipts: { string },
 	basket: { string }, -- bestioles dans le panier (sauvegardées aussi)
+	questDay: number, -- jour (UTC) des quêtes en cours
+	questProgress: { number },
+	questClaimed: { boolean },
+	questsDone: number, -- total de quêtes réussies (statistique)
 }
 
 local store: DataStore? = nil
@@ -74,6 +80,10 @@ local function defaultData(): PlayerData
 		adopted = 0,
 		receipts = {},
 		basket = {},
+		questDay = 0,
+		questProgress = {},
+		questClaimed = {},
+		questsDone = 0,
 	}
 end
 
@@ -125,6 +135,16 @@ local function sanitize(raw: any): PlayerData
 	data.receipts = idList(raw.receipts, function()
 		return true
 	end, 50, true)
+	data.questDay = num(raw.questDay, 0, 1e7, 0)
+	data.questsDone = num(raw.questsDone, 0, 1e9, 0)
+	local quests = Config.QuestsForDay(data.questDay)
+	for i = 1, Config.QuestsPerDay do
+		local q = quests[i]
+		local progress = if type(raw.questProgress) == "table" then raw.questProgress[i] else nil
+		local claimed = if type(raw.questClaimed) == "table" then raw.questClaimed[i] else nil
+		data.questProgress[i] = num(progress, 0, if q then q.target else 0, 0)
+		data.questClaimed[i] = claimed == true
+	end
 	return data
 end
 
@@ -135,6 +155,8 @@ local function snapshot(data: PlayerData): PlayerData
 	copy.discovered = table.clone(data.discovered)
 	copy.receipts = table.clone(data.receipts)
 	copy.basket = table.clone(data.basket)
+	copy.questProgress = table.clone(data.questProgress)
+	copy.questClaimed = table.clone(data.questClaimed)
 	return copy
 end
 
@@ -198,7 +220,80 @@ local function capacity(player: Player, data: PlayerData): number
 	return Config.NetCapacity(data.net) + (if player:GetAttribute("BigBasket") then Config.BigBasketBonus else 0)
 end
 
-local function syncPlayer(player: Player)
+---------------------------------------------------------------------
+-- Quêtes du jour
+---------------------------------------------------------------------
+local function questReward(player: Player, data: PlayerData): number
+	return math.max(Config.QuestMinReward, heartsPerSecond(player, data) * Config.QuestRewardSeconds)
+end
+
+-- Remet les quêtes à zéro quand le jour (UTC) change. Renvoie true si c'est un nouveau jour.
+local function ensureQuests(data: PlayerData): boolean
+	local today = Config.Today()
+	if data.questDay == today then
+		return false
+	end
+	data.questDay = today
+	data.questProgress = {}
+	data.questClaimed = {}
+	for i = 1, Config.QuestsPerDay do
+		data.questProgress[i] = 0
+		data.questClaimed[i] = false
+	end
+	return true
+end
+
+-- "id:progression:objectif:réclamée:récompense:texte" séparés par "|", lu par l'interface
+local function questString(player: Player, data: PlayerData): string
+	local parts = {}
+	local reward = questReward(player, data)
+	for i, q in Config.QuestsForDay(data.questDay) do
+		local text = string.format(q.text, q.target)
+		table.insert(parts, table.concat({
+			q.id,
+			tostring(data.questProgress[i] or 0),
+			tostring(q.target),
+			if data.questClaimed[i] then "1" else "0",
+			tostring(math.floor(reward)),
+			text,
+		}, ":"))
+	end
+	return table.concat(parts, "|")
+end
+
+local syncPlayer: (player: Player) -> ()
+
+local function addQuestProgress(player: Player, kind: string, amount: number)
+	local data = sessionData[player]
+	if not data or amount <= 0 then
+		return
+	end
+	ensureQuests(data)
+	local changed = false
+	for i, q in Config.QuestsForDay(data.questDay) do
+		if q.id == kind and not data.questClaimed[i] then
+			local before = data.questProgress[i] or 0
+			local after = math.min(q.target, before + amount)
+			if after ~= before then
+				data.questProgress[i] = after
+				changed = true
+				if after >= q.target then
+					Notify:FireClient(player, "Quête réussie ! Réclame ta récompense 📜")
+					Fx:FireClient(player, "quest", nil)
+				end
+			end
+		end
+	end
+	if changed then
+		syncPlayer(player)
+	end
+end
+
+local function fx(player: Player, kind: string, at: Vector3?)
+	Fx:FireClient(player, kind, at)
+end
+
+function syncPlayer(player: Player)
 	local data = sessionData[player]
 	if not data then
 		return
@@ -224,6 +319,8 @@ local function syncPlayer(player: Player)
 	player:SetAttribute("Zones", table.concat(data.zones, ","))
 	player:SetAttribute("Discovered", table.concat(data.discovered, ","))
 	player:SetAttribute("Box", math.floor(boxHearts[player] or 0))
+	ensureQuests(data)
+	player:SetAttribute("Quests", questString(player, data))
 end
 
 ---------------------------------------------------------------------
@@ -404,8 +501,8 @@ map.Name = "Monde"
 
 local ground = part({
 	Name = "Sol",
-	Size = Vector3.new(420, 2, 520),
-	Position = Vector3.new(0, -1, 140),
+	Size = Vector3.new(420, 2, 640),
+	Position = Vector3.new(0, -1, 200),
 	Color = Color3.fromRGB(165, 215, 135),
 	Material = Enum.Material.Grass,
 })
@@ -417,9 +514,9 @@ local W = Config.ZoneHalfWidth
 -- Murs invisibles autour des zones
 for _, w in
 	{
-		{ size = Vector3.new(2, 40, 360), pos = Vector3.new(-W - 1, 20, 190) },
-		{ size = Vector3.new(2, 40, 360), pos = Vector3.new(W + 1, 20, 190) },
-		{ size = Vector3.new(2 * W + 4, 40, 2), pos = Vector3.new(0, 20, 371) },
+		{ size = Vector3.new(2, 40, 480), pos = Vector3.new(-W - 1, 20, 250) },
+		{ size = Vector3.new(2, 40, 480), pos = Vector3.new(W + 1, 20, 250) },
+		{ size = Vector3.new(2 * W + 4, 40, 2), pos = Vector3.new(0, 20, 491) },
 	}
 do
 	part({ Name = "Limite", Size = w.size, Position = w.pos, Transparency = 1 }).Parent = map
@@ -471,7 +568,7 @@ for index, zone in Config.Zones do
 				CanCollide = false,
 			})
 			leaves.Parent = map
-		else
+		elseif zone.id == "montagne" then
 			local rock = part({
 				Name = "Rocher",
 				Size = Vector3.new(rng:NextNumber(4, 9), rng:NextNumber(3, 7), rng:NextNumber(4, 9)),
@@ -481,6 +578,38 @@ for index, zone in Config.Zones do
 				Orientation = Vector3.new(0, rng:NextNumber(0, 360), 0),
 			})
 			rock.Parent = map
+		elseif zone.id == "lagon" then
+			if rng:NextNumber() < 0.35 then
+				local pool = part({
+					Name = "Bassin",
+					Shape = Enum.PartType.Cylinder,
+					Size = Vector3.new(0.3, rng:NextNumber(8, 14), rng:NextNumber(8, 14)),
+					CFrame = CFrame.new(p + Vector3.new(0, 0.1, 0)) * CFrame.Angles(0, 0, math.rad(90)),
+					Color = Color3.fromRGB(70, 170, 220),
+					Material = Enum.Material.Glass,
+					Transparency = 0.25,
+					CanCollide = false,
+					CanQuery = false,
+				})
+				pool.Parent = map
+			else
+				local glow = part({
+					Name = "Luciole",
+					Shape = Enum.PartType.Ball,
+					Size = Vector3.new(0.8, 0.8, 0.8),
+					Position = p + Vector3.new(0, rng:NextNumber(2, 6), 0),
+					Color = Color3.fromRGB(255, 240, 140),
+					Material = Enum.Material.Neon,
+					CanCollide = false,
+					CanQuery = false,
+				})
+				local light = Instance.new("PointLight")
+				light.Color = Color3.fromRGB(255, 240, 140)
+				light.Range = 10
+				light.Brightness = 1
+				light.Parent = glow
+				glow.Parent = map
+			end
 		end
 	end
 	-- Portail (sauf la prairie, ouverte à tous)
@@ -532,7 +661,9 @@ for index, zone in Config.Zones do
 			data.hearts -= zone.price
 			table.insert(data.zones, zone.id)
 			syncPlayer(player)
-			Notify:FireClient(player, zone.name .. " ouverte ! De nouvelles bestioles t'attendent 🌲")
+			Notify:FireClient(player, zone.name .. " ouverte ! De nouvelles bestioles t'attendent ✨")
+			fx(player, "unlock", sign.Position)
+			addQuestProgress(player, "upgrade", 1)
 		end)
 	end
 end
@@ -592,9 +723,15 @@ local function catchCritter(player: Player, zone: Config.Zone, species: Config.S
 		return false
 	end
 	table.insert(bag, species.id)
+	local at = if model.PrimaryPart then model.PrimaryPart.Position else nil
 	model:Destroy()
 	syncPlayer(player)
 	Notify:FireClient(player, species.name .. " (" .. species.rarity .. ") dans ton panier ! " .. #bag .. "/" .. capacity(player, data))
+	fx(player, if species.rarity == "Commune" then "catch" else "catchRare", at)
+	addQuestProgress(player, "catch", 1)
+	if species.rarity ~= "Commune" then
+		addQuestProgress(player, "rare", 1)
+	end
 	task.delay(3, spawnWild, zone)
 	return true
 end
@@ -658,6 +795,8 @@ type Plot = {
 	spawnCFrame: CFrame,
 	sign: TextLabel,
 	boxLabel: TextLabel,
+	boxPosition: Vector3,
+	accueilPosition: Vector3,
 	slots: { Slot },
 }
 
@@ -737,6 +876,8 @@ local function onSlotTriggered(plot: Plot, slot: Slot, player: Player)
 		syncPlayer(player)
 		refreshPlot(plot)
 		Notify:FireClient(player, "Nouvel enclos ! 🏡")
+		fx(player, "unlock", slot.part.Position)
+		addQuestProgress(player, "upgrade", 1)
 		return
 	end
 	local id = data.pens[slot.index]
@@ -752,6 +893,8 @@ local function onSlotTriggered(plot: Plot, slot: Slot, player: Player)
 	syncPlayer(player)
 	refreshPlot(plot)
 	Notify:FireClient(player, species.name .. " a trouvé une famille ! +" .. bonus .. " ❤ 💌")
+	fx(player, "adopt", slot.part.Position)
+	addQuestProgress(player, "adopt", 1)
 end
 
 local function deposit(plot: Plot, player: Player)
@@ -783,6 +926,10 @@ local function deposit(plot: Plot, player: Player)
 	end
 	syncPlayer(player)
 	refreshPlot(plot)
+	if placed > 0 then
+		fx(player, "deposit", plot.accueilPosition)
+		addQuestProgress(player, "deposit", placed)
+	end
 	if #bag > 0 then
 		Notify:FireClient(player, placed .. " installée(s). Refuge plein : agrandis-le ou confie une bestiole à une famille")
 	elseif placed > 0 then
@@ -805,6 +952,8 @@ local function collect(plot: Plot, player: Player)
 	data.hearts += amount
 	syncPlayer(player)
 	Notify:FireClient(player, "+" .. amount .. " ❤")
+	fx(player, "collect", plot.boxPosition)
+	addQuestProgress(player, "collect", 1)
 end
 
 local function newPrompt(parent: Instance, action: string, object: string): ProximityPrompt
@@ -887,6 +1036,8 @@ local function buildPlot(index: number, origin: Vector3): Plot
 		spawnCFrame = CFrame.lookAt(origin + Vector3.new(0, 4, PLOT / 2 - 12), origin + Vector3.new(0, 4, PLOT)),
 		sign = sign,
 		boxLabel = boxLabel,
+		boxPosition = box.Position,
+		accueilPosition = accueil.Position,
 		slots = {},
 	}
 
@@ -1094,4 +1245,44 @@ UpgradeNet.OnServerEvent:Connect(function(player: Player)
 	data.net += 1
 	syncPlayer(player)
 	Notify:FireClient(player, "Panier agrandi : " .. capacity(player, data) .. " places 🧺")
+	fx(player, "buy", nil)
+	addQuestProgress(player, "upgrade", 1)
+end)
+
+ClaimQuest.OnServerEvent:Connect(function(player: Player, index: any)
+	local data = sessionData[player]
+	local now = os.clock()
+	if not data or type(index) ~= "number" or now - (lastRequest[player] or 0) < 0.3 then
+		return
+	end
+	lastRequest[player] = now
+	index = math.floor(index)
+	if ensureQuests(data) then
+		syncPlayer(player)
+		return
+	end
+	local q = Config.QuestsForDay(data.questDay)[index]
+	if not q or data.questClaimed[index] or (data.questProgress[index] or 0) < q.target then
+		return
+	end
+	local reward = math.floor(questReward(player, data))
+	data.questClaimed[index] = true
+	data.questsDone += 1
+	data.hearts += reward
+	syncPlayer(player)
+	Notify:FireClient(player, "Récompense de quête : +" .. reward .. " ❤ 📜")
+	fx(player, "reward", nil)
+end)
+
+-- Changement de jour pendant une session : les quêtes se renouvellent
+task.spawn(function()
+	while true do
+		task.wait(60)
+		for player, data in sessionData do
+			if ensureQuests(data) then
+				syncPlayer(player)
+				Notify:FireClient(player, "Nouvelles quêtes du jour ! 📜")
+			end
+		end
+	end
 end)
